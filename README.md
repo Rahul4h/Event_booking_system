@@ -46,26 +46,41 @@ Start the API, then run `python scripts/race_test.py`. It creates an event with 
 Assumptions
 
 • High Traffic & Limited Capacity: Assuming a maximum of 1,000 available seats with approximately 10,000 users attempting to book concurrently.
+
 • Repeated Refund Requests: Users may repeatedly submit refund requests for the same booking.
+
 • Unauthorized Entry Attempts: Individuals may attempt to enter the venue without a valid booked ticket.
+
 • Abandoned Reservations: Users might reserve a seat and never complete the final booking.
+
 • Invalid Inputs: Users may submit fake or random names and invalid strings in place of proper email addresses.
+
 • Promo Code Abuse: Users may attempt to apply promo codes even after the usage limit has been reached.
+
 • Accidental Double Payments: Users may accidentally submit duplicate payments due to retries or network delays.
 
 Design Decisions
 
 • Traffic & Concurrency Control: To manage simultaneous booking requests from thousands of users, a rate limiter is used alongside database locking to prevent race conditions when two users request the same seat at the exact same time.
+
 • Refund Validation: Before processing any refund, the system verifies whether the request is valid and calculates the exact refund amount the user is eligible to receive.
+
 • Ticket Ownership Verification: If a dispute arises between two users over the same ticket, OTP verification is used to confirm the rightful owner.
+
 • Reservation Policy: Because users might reserve seats without completing the purchase, a 20% upfront deposit is required at the time of reservation, and the reservation option is disabled on the final day.
+
 • Promo Code Validation: Every promo code is checked for validity and remaining usage limits before a discount is applied.
+
 • Idempotent Payments: Idempotency keys are implemented on payment endpoints to ensure users are never charged twice for the same transaction.
 
 Future Enhancements (If Given More Time)
 
 • Payment Gateway Integration: Integrate a real payment gateway to handle live transactions securely.
+
 • Assigned Seat Numbers: Allow users to book specific, numbered seats so ownership disputes can be resolved immediately.
+
 • Email Verification: Enforce proper email verification during registration or booking to prevent fake accounts and invalid inputs.
+
 • SMS & Email OTP Delivery: Send OTP codes directly to the user's phone number or email address rather than displaying them in the interface.
+
 • Load Balancing: Implement a load balancer to smoothly distribute traffic during popular, high-demand shows with limited seating.
