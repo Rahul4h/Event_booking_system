@@ -1,12 +1,7 @@
-from datetime import datetime, timezone
-from sqlalchemy import create_engine, String, Integer, DateTime, ForeignKey, CheckConstraint, UniqueConstraint, Boolean
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
-from .config import DATABASE_URL
-
-class Base(DeclarativeBase): pass
-engine=create_engine(DATABASE_URL, connect_args={"check_same_thread":False,"timeout":30} if DATABASE_URL.startswith("sqlite") else {}, pool_pre_ping=True)
-SessionLocal=sessionmaker(bind=engine,autoflush=False,expire_on_commit=False)
-def now(): return datetime.now(timezone.utc)
+from datetime import datetime
+from sqlalchemy import String, Integer, DateTime, ForeignKey, CheckConstraint, UniqueConstraint, Boolean
+from sqlalchemy.orm import Mapped, mapped_column
+from .db import Base, now
 class User(Base):
     __tablename__='users'
     id:Mapped[int]=mapped_column(primary_key=True)
@@ -26,7 +21,11 @@ class Customer(Base):
     phone:Mapped[str]=mapped_column(String(32))
     created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
 class Event(Base):
-    __tablename__='events'; __table_args__=(CheckConstraint('total_seats = vip_capacity + general_capacity'),)
+    __tablename__='events'; __table_args__=(
+        CheckConstraint('total_seats = vip_capacity + general_capacity',name='ck_event_capacity_sum'),
+        CheckConstraint('vip_capacity >= 0 AND general_capacity >= 0 AND total_seats > 0',name='ck_event_capacity_nonnegative'),
+        CheckConstraint('vip_price >= 0 AND general_price >= 0',name='ck_event_prices_nonnegative'),
+    )
     id:Mapped[int]=mapped_column(primary_key=True)
     organizer_id:Mapped[int]=mapped_column(ForeignKey('users.id'))
     title:Mapped[str]=mapped_column(String(180)); description:Mapped[str]=mapped_column(String(2000),default='')
@@ -34,12 +33,23 @@ class Event(Base):
     total_seats:Mapped[int]=mapped_column(Integer); vip_capacity:Mapped[int]=mapped_column(Integer); general_capacity:Mapped[int]=mapped_column(Integer)
     vip_price:Mapped[int]=mapped_column(Integer); general_price:Mapped[int]=mapped_column(Integer)
 class Promo(Base):
-    __tablename__='promos'; __table_args__=(UniqueConstraint('event_id','code'),)
+    __tablename__='promos'; __table_args__=(
+        UniqueConstraint('event_id','code',name='uq_promo_event_code'),
+        CheckConstraint("ticket_type in ('vip','general','both')",name='ck_promo_ticket_type'),
+        CheckConstraint('discount_percent BETWEEN 1 AND 100',name='ck_promo_discount_range'),
+        CheckConstraint('usage_limit > 0 AND usage_count >= 0 AND usage_count <= usage_limit',name='ck_promo_usage_bounds'),
+    )
     id:Mapped[int]=mapped_column(primary_key=True); event_id:Mapped[int]=mapped_column(ForeignKey('events.id')); organizer_id:Mapped[int]=mapped_column(ForeignKey('users.id'))
     code:Mapped[str]=mapped_column(String(40)); ticket_type:Mapped[str]=mapped_column(String(10)); discount_percent:Mapped[int]=mapped_column(Integer)
     usage_limit:Mapped[int]=mapped_column(Integer); usage_count:Mapped[int]=mapped_column(Integer,default=0); expires_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),nullable=True); active:Mapped[bool]=mapped_column(Boolean,default=True)
 class Booking(Base):
-    __tablename__='bookings'; __table_args__=(CheckConstraint("ticket_type in ('vip','general')"),CheckConstraint("status in ('confirmed','reserved','cancelled','expired','refunded')"),CheckConstraint('quantity>0'))
+    __tablename__='bookings'; __table_args__=(
+        CheckConstraint("ticket_type in ('vip','general')",name='ck_booking_ticket_type'),
+        CheckConstraint("status in ('confirmed','reserved','cancelled','expired','refunded')",name='ck_booking_status'),
+        CheckConstraint('quantity > 0',name='ck_booking_quantity_positive'),
+        CheckConstraint('unit_price >= 0 AND subtotal >= 0 AND discount >= 0 AND discount <= subtotal',name='ck_booking_amounts'),
+        CheckConstraint('deposit_paid >= 0 AND deposit_paid <= subtotal - discount',name='ck_booking_deposit_bounds'),
+    )
     id:Mapped[int]=mapped_column(primary_key=True); customer_email:Mapped[str]=mapped_column(ForeignKey('customers.email'),index=True); event_id:Mapped[int]=mapped_column(ForeignKey('events.id'),index=True)
     ticket_type:Mapped[str]=mapped_column(String(10)); quantity:Mapped[int]=mapped_column(Integer); unit_price:Mapped[int]=mapped_column(Integer); subtotal:Mapped[int]=mapped_column(Integer)
     discount:Mapped[int]=mapped_column(Integer,default=0); promo_id:Mapped[int]=mapped_column(ForeignKey('promos.id'),nullable=True); status:Mapped[str]=mapped_column(String(20),index=True)
@@ -53,7 +63,10 @@ class PromoRedemption(Base):
     id:Mapped[int]=mapped_column(primary_key=True); promo_id:Mapped[int]=mapped_column(ForeignKey('promos.id')); booking_id:Mapped[int]=mapped_column(ForeignKey('bookings.id'),unique=True)
     customer_email:Mapped[str]=mapped_column(ForeignKey('customers.email')); redeemed_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
 class Refund(Base):
-    __tablename__='refunds'
+    __tablename__='refunds'; __table_args__=(
+        CheckConstraint('amount >= 0',name='ck_refund_amount_nonnegative'),
+        CheckConstraint('percentage BETWEEN 0 AND 100',name='ck_refund_percentage_range'),
+    )
     id:Mapped[int]=mapped_column(primary_key=True); booking_id:Mapped[int]=mapped_column(ForeignKey('bookings.id'),unique=True); customer_email:Mapped[str]=mapped_column(ForeignKey('customers.email'))
     amount:Mapped[int]=mapped_column(Integer); percentage:Mapped[int]=mapped_column(Integer); reason:Mapped[str]=mapped_column(String(300)); status:Mapped[str]=mapped_column(String(20),default='approved'); created_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),default=now)
 class IdempotencyRecord(Base):

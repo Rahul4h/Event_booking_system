@@ -7,7 +7,8 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.config import ADMIN_BOOTSTRAP_KEY,ORGANIZER_PASSWORD
 from app.cache import state
-from app.models import SessionLocal,Booking,now
+from app.db import SessionLocal,now
+from app.models import Booking,Customer,Promo
 class CheckoutApiTests(unittest.TestCase):
  @classmethod
  def setUpClass(cls):
@@ -56,6 +57,18 @@ class CheckoutApiTests(unittest.TestCase):
   self.assertEqual(promo.status_code,200,promo.text);body=self.payload(event,2);body['promo_code']='ONCE'
   r=self.client.post('/api/bookings/book',headers={'Idempotency-Key':str(uuid.uuid4())},json=body);self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.json()['amount_paid_now'],9000)
   other=self.payload(event);other['promo_code']='ONCE';rejected=self.client.post('/api/bookings/book',headers={'Idempotency-Key':str(uuid.uuid4())},json=other);self.assertEqual(rejected.status_code,409)
+ def test_failed_promo_booking_rolls_back_customer_insert(self):
+  event=self.make_event();body=self.payload(event);body['promo_code']='DOES-NOT-EXIST';email=body['email']
+  rejected=self.client.post('/api/bookings/book',headers={'Idempotency-Key':str(uuid.uuid4())},json=body);self.assertEqual(rejected.status_code,409)
+  with SessionLocal() as db:self.assertIsNone(db.get(Customer,email))
+  available=next(x for x in self.client.get('/api/events').json() if x['id']==event)['available']['general'];self.assertEqual(available,2)
+ def test_database_rejects_out_of_range_promo_discount(self):
+  event=self.make_event()
+  with SessionLocal() as db:
+   db.add(Promo(event_id=event,organizer_id=1,code='BAD',ticket_type='general',discount_percent=101,usage_limit=1,usage_count=0,active=True))
+   from sqlalchemy.exc import IntegrityError
+   with self.assertRaises(IntegrityError):db.commit()
+   db.rollback()
  def test_expired_reservation_releases_stock_and_refreshes_customer_cache(self):
   event=self.make_event();body=self.payload(event);body['kind']='reserve';r=self.client.post('/api/bookings/reserve',headers={'Idempotency-Key':str(uuid.uuid4())},json=body);self.assertEqual(r.status_code,200,r.text)
   session=self.client.post('/api/customer/otp/verify',json={'email':body['email'],'otp':r.json()['otp']}).json()['access_token']

@@ -1,6 +1,7 @@
 from getpass import getpass
 from sqlalchemy import select
-from .models import Base,engine,SessionLocal,User
+from .db import Base,engine,SessionLocal
+from .models import User
 from .main import passwords
 Base.metadata.create_all(engine)
 email=input('Admin email: ').strip().lower(); name=input('Admin name: ').strip(); password=getpass('Admin password (8+ chars): ')

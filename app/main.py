@@ -15,15 +15,13 @@ from pydantic import BaseModel,EmailStr,Field,field_validator
 import jwt
 from jwt.exceptions import InvalidTokenError
 from .config import SECRET_KEY,RESERVATION_HOURS,ORGANIZER_PASSWORD,ADMIN_BOOTSTRAP_KEY,RATE_LIMIT_PER_SECOND,APP_ENV
-from .models import Base,engine,SessionLocal,now,User,OrganizerCredential,Customer,Event,Ticket,Promo,Booking,PromoRedemption,Refund,IdempotencyRecord
+from .db import Base,engine,SessionLocal,now
+from .models import User,OrganizerCredential,Customer,Event,Ticket,Promo,Booking,PromoRedemption,Refund,IdempotencyRecord
 from .cache import state
+from .policies import normalize_dt,refund_percent,refund_amount
 
 passwords=PasswordHash.recommended()
 CACHE_TTL=86400; OTP_TTL=60; JWT_ALGORITHM='HS256'; bearer=HTTPBearer(auto_error=False)
-def normalize_dt(value):return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
-def refund_percent(purchased_at,event_at,requested_at):
-    if normalize_dt(event_at).date()<=normalize_dt(requested_at).date():return 0
-    return 90 if (normalize_dt(requested_at)-normalize_dt(purchased_at)).total_seconds()<=6*3600 else 70
 def _seed():
     if APP_ENV=='production':
         if len(SECRET_KEY)<32 or SECRET_KEY in ('local-dev-only-change-me','generate-a-long-random-secret-before-deploying') or len(ADMIN_BOOTSTRAP_KEY)<32 or ADMIN_BOOTSTRAP_KEY in ('change-this-admin-bootstrap-key','replace-with-a-long-private-bootstrap-key') or len(ORGANIZER_PASSWORD)<12 or ORGANIZER_PASSWORD=='rahul1234':raise RuntimeError('Set strong SECRET_KEY, ADMIN_BOOTSTRAP_KEY, and ORGANIZER_PASSWORD in production')
@@ -336,14 +334,12 @@ def cancel_booking(booking_id:int,data:CancelIn,email:str=Depends(customer_email
         if b.status not in ('confirmed','reserved'):raise HTTPException(409,'This booking cannot be cancelled')
         e=_lock_event(db,b.event_id)
         if normalize_dt(e.event_date).date()<=now().date():raise HTTPException(409,'Cancellation is closed on event day')
-        pct=refund_percent(b.created_at,e.event_date,now());amount=b.deposit_paid*pct//100
+        pct=refund_percent(b.created_at,e.event_date,now());amount=refund_amount(b.deposit_paid,pct)
         db.add(Refund(booking_id=b.id,customer_email=email,amount=amount,percentage=pct,reason=data.reason,status='approved'))
         b.status='cancelled';b.payment_status='refunded' if amount>=b.deposit_paid else 'partially_refunded'
         for t in db.scalars(select(Ticket).where(Ticket.booking_id==b.id)).all():t.situation='available';t.booking_id=None
         db.commit();_refresh_customer_cache(email);return {'booking_id':b.id,'status':'cancelled','refund_amount':amount,'refund_percent':pct}
     except HTTPException:db.rollback();raise
-    except IntegrityError:
-        db.rollback();return {'booking_id':booking_id,'status':'cancelled','already_cancelled':True}
     except Exception:db.rollback();raise
 @app.get('/api/organizer/summary')
 def organizer_summary(db:Session=Depends(get_db),u:User=Depends(role('organizer','admin'))):

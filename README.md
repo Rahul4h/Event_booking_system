@@ -36,6 +36,14 @@ Organizer customer email/phone and sold/reserved counts are returned only by the
 - Promo usage counts successful booking transactions, not ticket quantity or unique people. Use is consumed at booking and is not restored after cancellation.
 - Organizer earnings use collected payments less a 10% platform fee. Prices are whole BDT, stored as integers to avoid floating point arithmetic. A price of `5000` means BDT 5,000 per ticket.
 
+### SOLID and ACID review
+
+The database connection/session setup lives in `app/db.py`, SQLAlchemy table definitions live in `app/models.py`, and the pure refund rules live in `app/policies.py`. This separates connection management, persistence shape, and policy logic. `app/main.py` still contains HTTP routes and coordinates several application workflows, so SOLID separation is partial; a follow-up should move booking, cancellation, and authentication use cases into service modules behind narrower interfaces.
+
+For booking, reservation payment, cancellation/refund, and promo usage, SQL is the source of truth and related inventory, booking, promo redemption, refund, and idempotency writes are committed in one transaction. SQLite starts an immediate write transaction; PostgreSQL locks the event and applicable promo/booking rows. Database check constraints now reject invalid event capacities/prices, promo limits/discounts, booking amounts/states, and refund values even if a request-level check is bypassed. Idempotency uniqueness protects retries. Redis cache updates happen after the SQL commit and can be rebuilt from SQL; Redis is not part of the database transaction, so this is eventual cache consistency rather than a distributed ACID transaction.
+
+`create_all()` creates these constraints for a new database but does not alter an existing database schema. Back up existing data and apply a reviewed schema migration before upgrading a deployed database; Alembic migrations are a production follow-up.
+
 ## Tests and concurrency proof
 
 Run unit/API tests: `python -m unittest discover -s tests`.
