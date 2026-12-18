@@ -36,9 +36,17 @@ Organizer customer email/phone and sold/reserved counts are returned only by the
 - Promo usage counts successful booking transactions, not ticket quantity or unique people. Use is consumed at booking and is not restored after cancellation.
 - Organizer earnings use collected payments less a 10% platform fee. Prices are whole BDT, stored as integers to avoid floating point arithmetic. A price of `5000` means BDT 5,000 per ticket.
 
-### SOLID and ACID review
+## Code structure and SOLID boundaries
 
-The database connection/session setup lives in `app/db.py`, SQLAlchemy table definitions live in `app/models.py`, and the pure refund rules live in `app/policies.py`. This separates connection management, persistence shape, and policy logic. `app/main.py` still contains HTTP routes and coordinates several application workflows, so SOLID separation is partial; a follow-up should move booking, cancellation, and authentication use cases into service modules behind narrower interfaces.
+- `app/main.py` owns application startup/shutdown, middleware, static serving, and router registration.
+- `app/api/` owns HTTP routes, dependency wiring, and request/response mapping. Routes delegate use cases rather than running SQL workflows inline.
+- `app/services/` owns application use cases: booking/payment/cancellation, event/promo management, authentication, organizer reports, and reservation/cache coordination. Use cases raise `ApplicationError`; the app translates it to HTTP responses.
+- `app/schemas.py` owns validated request models; `app/security.py` owns token/password/OTP primitives; `app/policies.py` owns pure business rules.
+- `app/models.py` owns normalized ORM tables; `app/db.py` owns engine/session setup; `app/cache.py` owns Redis state and its development fallback.
+
+This separates HTTP, application workflows, policy, persistence, and infrastructure so each can change behind a narrower boundary. SQLAlchemy sessions are passed into services by the API dependency layer, and services do not import FastAPI routers. This is a pragmatic SOLID-oriented structure; for larger growth, split the broad booking use-case module by aggregate and add repository interfaces only where they make persistence replaceable or simpler to test.
+
+### ACID review
 
 For booking, reservation payment, cancellation/refund, and promo usage, SQL is the source of truth and related inventory, booking, promo redemption, refund, and idempotency writes are committed in one transaction. SQLite starts an immediate write transaction; PostgreSQL locks the event and applicable promo/booking rows. Database check constraints now reject invalid event capacities/prices, promo limits/discounts, booking amounts/states, and refund values even if a request-level check is bypassed. Idempotency uniqueness protects retries. Redis cache updates happen after the SQL commit and can be rebuilt from SQL; Redis is not part of the database transaction, so this is eventual cache consistency rather than a distributed ACID transaction.
 
@@ -51,9 +59,47 @@ Start the API, then run `python scripts/race_test.py`. It creates an event with 
 
 ## Decisions and next steps
 
-The shared organizer secret and browser-displayed OTP are demo choices requested for this task. SQLite's pessimistic writer lock protects the demo database; use PostgreSQL row locks for concurrent multi-instance operation.
+Assumptions
 
-### Future enhancements for production
+• High Traffic & Limited Capacity: Assuming a maximum of 1,000 available seats with approximately 10,000 users attempting to book concurrently.
+
+• Repeated Refund Requests: Users may repeatedly submit refund requests for the same booking.
+
+• Unauthorized Entry Attempts: Individuals may attempt to enter the venue without a valid booked ticket.
+
+• Abandoned Reservations: Users might reserve a seat and never complete the final booking.
+
+• Invalid Inputs: Users may submit fake or random names and invalid strings in place of proper email addresses.
+
+• Promo Code Abuse: Users may attempt to apply promo codes even after the usage limit has been reached.
+
+• Accidental Double Payments: Users may accidentally submit duplicate payments due to retries or network delays.
+
+Design Decisions
+
+• Traffic & Concurrency Control: To manage simultaneous booking requests from thousands of users, a rate limiter is used alongside database locking to prevent race conditions when two users request the same seat at the exact same time.
+
+• Refund Validation: Before processing any refund, the system verifies whether the request is valid and calculates the exact refund amount the user is eligible to receive.
+
+• Ticket Ownership Verification: If a dispute arises between two users over the same ticket, OTP verification is used to confirm the rightful owner.
+
+• Reservation Policy: Because users might reserve seats without completing the purchase, a 20% upfront deposit is required at the time of reservation, and the reservation option is disabled on the final day.
+
+• Promo Code Validation: Every promo code is checked for validity and remaining usage limits before a discount is applied.
+
+• Idempotent Payments: Idempotency keys are implemented on payment endpoints to ensure users are never charged twice for the same transaction.
+
+Future Enhancements (If Given More Time)
+
+
+
+• Assigned Seat Numbers: Allow users to book specific, numbered seats so ownership disputes can be resolved immediately.
+
+• Email Verification: Enforce proper email verification during registration or booking to prevent fake accounts and invalid inputs.
+
+
+• Load Balancing: Implement a load balancer to smoothly distribute traffic during popular, high-demand shows with limited seating.
+
 
 - **Identity and access:** replace the shared organizer password with individual accounts, least-privilege roles, MFA for admins/organizers, password reset and rotation flows, and short-lived access tokens with revocable refresh sessions. Consider secure, HttpOnly, SameSite cookies with CSRF protection instead of JavaScript-readable tokens; sessionStorage reduces persistence but does not protect against XSS.
 - **OTP delivery and abuse controls:** send OTPs through a verified email/SMS provider, never return them from production booking APIs, add resend cooldowns and per-account/device/network limits, and monitor verification failures. Keep OTPs hashed at rest where feasible and ensure logs never include OTPs or tokens.
