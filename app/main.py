@@ -82,7 +82,11 @@ def get_db():
     db=SessionLocal()
     try:yield db
     finally:db.close()
-def _token(subject,role,ttl_hours=8):return jwt.encode({'sub':str(subject),'role':role,'exp':now()+timedelta(hours=ttl_hours)},SECRET_KEY,algorithm=JWT_ALGORITHM)
+def _credential_version(cred):return int(normalize_dt(cred.updated_at).timestamp()*1_000_000)
+def _token(subject,role,ttl_hours=8,credential_version=None):
+    claims={'sub':str(subject),'role':role,'exp':now()+timedelta(hours=ttl_hours)}
+    if credential_version is not None:claims['credential_version']=credential_version
+    return jwt.encode(claims,SECRET_KEY,algorithm=JWT_ALGORITHM)
 def _claims(creds):
     if not creds:raise HTTPException(401,'Authentication required')
     try:return jwt.decode(creds.credentials,SECRET_KEY,algorithms=[JWT_ALGORITHM])
@@ -93,6 +97,9 @@ def user_dep(creds:HTTPAuthorizationCredentials|None=Depends(bearer),db:Session=
     try:u=db.get(User,int(c['sub']))
     except (ValueError,TypeError):u=None
     if not u or u.role!=c['role']:raise HTTPException(401,'Account is no longer active')
+    if u.role=='organizer':
+        cred=db.get(OrganizerCredential,1)
+        if not cred or c.get('credential_version')!=_credential_version(cred):raise HTTPException(401,'Organizer password changed; sign in again')
     return u
 def role(*roles):
     def check(u:User=Depends(user_dep)):
@@ -158,13 +165,6 @@ class OtpVerify(BaseModel):
     @classmethod
     def normalize_email(cls,v):return v.strip().lower()
 
-def _snapshot(customer,email,name,phone):
-    rows=customer.scalars(select(Booking).where(Booking.customer_email==email).order_by(Booking.created_at.desc())).all();out=[]
-    for b in rows:
-        e=customer.get(Event,b.event_id)
-        if e:out.append(_booking_view(b,e))
-    state.put('customer:'+email,{'name':name,'email':email,'phone':phone,'bookings':out},CACHE_TTL)
-
 @app.post('/api/admin/register')
 def admin_register(data:AdminRegister,db:Session=Depends(get_db)):
     if not hmac.compare_digest(data.bootstrap_key,ADMIN_BOOTSTRAP_KEY):raise HTTPException(403,'Invalid admin bootstrap key')
@@ -180,7 +180,7 @@ def admin_login(data:AdminLogin,db:Session=Depends(get_db)):
 def organizer_login(data:OrganizerLogin,db:Session=Depends(get_db)):
     cred=db.get(OrganizerCredential,1);u=db.scalar(select(User).where(User.role=='organizer').order_by(User.id).limit(1))
     if not cred or not u or not passwords.verify(data.password,cred.password_hash):raise HTTPException(401,'Incorrect organizer password')
-    return {'access_token':_token(u.id,'organizer'),'token_type':'bearer','user':{'name':'Organizer','role':'organizer'}}
+    return {'access_token':_token(u.id,'organizer',credential_version=_credential_version(cred)),'token_type':'bearer','user':{'name':'Organizer','role':'organizer'}}
 @app.put('/api/admin/organizer-password')
 def set_organizer_password(data:SetOrganizerPassword,db:Session=Depends(get_db),u:User=Depends(role('admin'))):
     cred=db.get(OrganizerCredential,1)
@@ -188,6 +188,7 @@ def set_organizer_password(data:SetOrganizerPassword,db:Session=Depends(get_db),
     else:cred.password_hash=passwords.hash(data.password)
     organizer=db.scalar(select(User).where(User.role=='organizer').order_by(User.id).limit(1))
     if organizer:organizer.password_hash=cred.password_hash
+    cred.updated_at=now()
     db.commit();return {'updated':True}
 @app.get('/api/me')
 def me(u:User=Depends(user_dep)):return {'name':u.name,'role':u.role}
@@ -221,7 +222,7 @@ def check_promo(event_id:int,ticket_type:str,code:str,db:Session=Depends(get_db)
     return {'valid':True,'discount_percent':p.discount_percent,'remaining_uses':p.usage_limit-p.usage_count}
 
 @app.post('/api/bookings/{kind}')
-def create_booking(kind:str,data:BookIn,request:Request,idempotency_key:str=Header(alias='Idempotency-Key',min_length=16,max_length=100),db:Session=Depends(get_db)):
+def create_booking(kind:str,data:BookIn,idempotency_key:str=Header(alias='Idempotency-Key',min_length=16,max_length=100),db:Session=Depends(get_db)):
     if kind not in ('book','reserve') or kind!=data.kind or data.ticket_type not in ('vip','general'):raise HTTPException(422,'Invalid booking kind or ticket type')
     email=str(data.email).lower();digest=hashlib.sha256(json.dumps({'event_id':data.event_id,'ticket_type':data.ticket_type,'quantity':data.quantity,'promo':(data.promo_code or '').upper(),'kind':kind,'name':data.name,'phone':data.phone},sort_keys=True).encode()).hexdigest()
     try:

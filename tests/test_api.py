@@ -1,9 +1,11 @@
 import os,uuid,unittest
 from datetime import datetime,timedelta,timezone
-os.environ['DATABASE_URL']='sqlite:///./test_ticketing_v2.sqlite'
+os.environ['DATABASE_URL']=f"sqlite:///./test_ticketing_v2_{uuid.uuid4().hex}.sqlite"
+os.environ['ORGANIZER_PASSWORD']='TestOrganizerPassword2026!'
 os.environ.setdefault('APP_ENV','development')
 from fastapi.testclient import TestClient
 from app.main import app
+from app.config import ADMIN_BOOTSTRAP_KEY,ORGANIZER_PASSWORD
 from app.cache import state
 from app.models import SessionLocal,Booking,now
 class CheckoutApiTests(unittest.TestCase):
@@ -27,6 +29,13 @@ class CheckoutApiTests(unittest.TestCase):
   claims=__import__('jwt').decode(auth.json()['access_token'],options={'verify_signature':False});self.assertNotIn('email',claims);self.assertNotIn(body['email'],auth.json()['access_token'])
   visible=self.client.get('/api/customer/bookings',headers={'Authorization':'Bearer '+auth.json()['access_token']});self.assertEqual(visible.status_code,200);self.assertEqual(len(visible.json()['bookings']),1);self.assertNotIn('customer',visible.json());self.assertNotIn(body['email'],visible.text)
   replay=self.client.post('/api/customer/otp/verify',json={'email':body['email'],'otp':a.json()['otp']});self.assertEqual(replay.status_code,401)
+ def test_admin_password_rotation_revokes_existing_organizer_jwt(self):
+  admin_email=f'{uuid.uuid4().hex}@example.com';registered=self.client.post('/api/admin/register',json={'name':'Test Admin','email':admin_email,'password':'TestAdminPassword2026!','bootstrap_key':ADMIN_BOOTSTRAP_KEY});self.assertEqual(registered.status_code,200,registered.text);admin_token=registered.json()['access_token']
+  old=self.organizer_token;changed=self.client.put('/api/admin/organizer-password',headers={'Authorization':'Bearer '+admin_token},json={'password':'NewOrganizerPassword2026!'});self.assertEqual(changed.status_code,200,changed.text)
+  revoked=self.client.get('/api/organizer/summary',headers={'Authorization':'Bearer '+old});self.assertEqual(revoked.status_code,401)
+  logged=self.client.post('/api/organizer/login',json={'password':'NewOrganizerPassword2026!'});self.assertEqual(logged.status_code,200,logged.text);self.assertEqual(self.client.get('/api/organizer/summary',headers={'Authorization':'Bearer '+logged.json()['access_token']}).status_code,200)
+  reset=self.client.put('/api/admin/organizer-password',headers={'Authorization':'Bearer '+admin_token},json={'password':ORGANIZER_PASSWORD});self.assertEqual(reset.status_code,200)
+  restored=self.client.post('/api/organizer/login',json={'password':ORGANIZER_PASSWORD});self.assertEqual(restored.status_code,200,restored.text);type(self).organizer_token=restored.json()['access_token']
  def test_cancel_releases_inventory_and_blocks_event_day(self):
   event=self.make_event();body=self.payload(event);r=self.client.post('/api/bookings/book',headers={'Idempotency-Key':str(uuid.uuid4())},json=body);otp=self.client.post('/api/customer/otp/verify',json={'email':body['email'],'otp':r.json()['otp']}).json();token=otp['access_token']
   canceled=self.client.post(f"/api/customer/bookings/{r.json()['booking_id']}/cancel",headers={'Authorization':'Bearer '+token},json={'reason':'Test cancellation'});self.assertEqual(canceled.status_code,200,canceled.text);self.assertEqual(canceled.json()['status'],'cancelled')

@@ -23,7 +23,7 @@ Customers can see sales deadlines, pay reservation balances, and cancel before e
 
 ## Organizer and admin
 
-Organizer login uses the shared password `rahul1234` for this demo. The password is Argon2-hashed in the database; admins can change it. Anyone who knows the shared password gets organizer access, so deployments should replace it and consider per-organizer accounts.
+Organizer login uses the shared password `rahul1234` for this demo. The password is Argon2-hashed in the database; admins can change it. Anyone who knows the shared password gets organizer access, so deployments should replace it and consider per-organizer accounts. Password rotation immediately invalidates previously issued organizer JWTs.
 
 Admin registration requires `ADMIN_BOOTSTRAP_KEY`; admin login uses the email/password created there. The admin page only manages the shared organizer password. The bootstrap key is never returned by the API.
 
