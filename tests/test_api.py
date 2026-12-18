@@ -30,6 +30,7 @@ class CheckoutApiTests(unittest.TestCase):
  def test_cancel_releases_inventory_and_blocks_event_day(self):
   event=self.make_event();body=self.payload(event);r=self.client.post('/api/bookings/book',headers={'Idempotency-Key':str(uuid.uuid4())},json=body);otp=self.client.post('/api/customer/otp/verify',json={'email':body['email'],'otp':r.json()['otp']}).json();token=otp['access_token']
   canceled=self.client.post(f"/api/customer/bookings/{r.json()['booking_id']}/cancel",headers={'Authorization':'Bearer '+token},json={'reason':'Test cancellation'});self.assertEqual(canceled.status_code,200,canceled.text);self.assertEqual(canceled.json()['status'],'cancelled')
+  cached=self.client.get('/api/customer/bookings',headers={'Authorization':'Bearer '+token}).json();self.assertEqual(cached['bookings'][0]['status'],'cancelled')
   e=next(x for x in self.client.get('/api/events').json() if x['id']==event);self.assertEqual(e['available']['general'],2)
  def test_concurrent_double_click_creates_one_booking(self):
   from concurrent.futures import ThreadPoolExecutor
