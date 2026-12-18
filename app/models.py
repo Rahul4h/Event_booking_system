@@ -13,6 +13,10 @@ class User(Base):
 class Event(Base):
     __tablename__='events'; __table_args__=(CheckConstraint('total_seats = vip_capacity + general_capacity'),)
     id:Mapped[int]=mapped_column(primary_key=True); organizer_id:Mapped[int]=mapped_column(ForeignKey('users.id')); title:Mapped[str]=mapped_column(String(180)); description:Mapped[str]=mapped_column(String(2000),default=''); venue:Mapped[str]=mapped_column(String(250)); event_date:Mapped[datetime]=mapped_column(DateTime(timezone=True)); sales_end:Mapped[datetime]=mapped_column(DateTime(timezone=True)); total_seats:Mapped[int]=mapped_column(Integer); vip_capacity:Mapped[int]=mapped_column(Integer); general_capacity:Mapped[int]=mapped_column(Integer); vip_price:Mapped[int]=mapped_column(Integer); general_price:Mapped[int]=mapped_column(Integer)
+class Ticket(Base):
+    __tablename__='tickets'
+    __table_args__=(CheckConstraint("type in ('vip','general')"),CheckConstraint("situation in ('sold','available','reserved')"))
+    id:Mapped[int]=mapped_column(primary_key=True); event_id:Mapped[int]=mapped_column(ForeignKey('events.id'),index=True); type:Mapped[str]=mapped_column(String(10)); situation:Mapped[str]=mapped_column(String(12),default='available',index=True); booking_id:Mapped[int]=mapped_column(ForeignKey('bookings.id'),nullable=True)
 class Promo(Base):
     __tablename__='promos'; __table_args__=(UniqueConstraint('event_id','code'),)
     id:Mapped[int]=mapped_column(primary_key=True); event_id:Mapped[int]=mapped_column(ForeignKey('events.id')); organizer_id:Mapped[int]=mapped_column(ForeignKey('users.id')); code:Mapped[str]=mapped_column(String(40)); ticket_type:Mapped[str]=mapped_column(String(10)); discount_percent:Mapped[int]=mapped_column(Integer); usage_limit:Mapped[int]=mapped_column(Integer); usage_count:Mapped[int]=mapped_column(Integer,default=0); expires_at:Mapped[datetime]=mapped_column(DateTime(timezone=True),nullable=True); active:Mapped[bool]=mapped_column(Boolean,default=True)

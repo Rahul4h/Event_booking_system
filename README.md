@@ -21,7 +21,7 @@ Start the API, then run `python scripts/race_test.py`. It submits 55 concurrent 
 
 ## Decisions
 
-- Capacity is partitioned between VIP and General and the total must equal their sum. Confirmed sales and reservations both consume capacity. SQLite `BEGIN IMMEDIATE` serializes writers and prevents overselling in this single-database deployment.
+- Capacity is partitioned between VIP and General and the total must equal their sum. Each seat has a `tickets` row with `type` (`vip`/`general`) and `situation` (`available`/`reserved`/`sold`); a booking groups one or more seat rows. Confirmed sales and reservations both consume capacity. SQLite `BEGIN IMMEDIATE` serializes writers and prevents overselling in this single-database deployment.
 - Reserve charges 20% of the discounted amount. The remaining 80% is due before the final sales day. Reservations are unavailable in the final 24 hours and expire at the earlier of 48 hours after reservation or 24 hours before sales close. An expiry worker runs every 30 seconds while the service is running. Expired deposits are not refunded.
 - Promo usage counts successful booking transactions, independent of ticket quantity or customer. Codes are checked for event, ticket category, expiry, active state, and remaining uses. Redemption is recorded with the booking and not restored after refund.
 - One refund request per booking. Cancel within six hours of purchase: 90% of amount paid. Later, before event day: 70%. On event day: 0%. Refund entries are approved ledger entries; payment-provider money movement is not connected.

@@ -11,7 +11,7 @@ import jwt
 from jwt.exceptions import InvalidTokenError
 from pydantic import BaseModel, EmailStr, Field
 from .config import SECRET_KEY, RESERVATION_HOURS
-from .models import Base, engine, SessionLocal, User, Event, Promo, Booking, PromoRedemption, Refund, now
+from .models import Base, engine, SessionLocal, User, Event, Ticket, Promo, Booking, PromoRedemption, Refund, now
 
 passwords=PasswordHash.recommended()
 @asynccontextmanager
@@ -44,7 +44,9 @@ def refund_percent(purchased_at, event_at, requested_at):
     return 90 if (normalize_dt(requested_at)-normalize_dt(purchased_at)).total_seconds() <= 6*3600 else 70
 def expire_reservations(db):
     expired=db.scalars(select(Booking).where(Booking.status=='reserved',Booking.reservation_expires_at<=now())).all()
-    for b in expired: b.status='expired'; b.payment_status='deposit_forfeited'
+    for b in expired:
+        b.status='expired'; b.payment_status='deposit_forfeited'
+        for t in db.scalars(select(Ticket).where(Ticket.booking_id==b.id)).all(): t.situation='available'; t.booking_id=None
     db.commit()
 def current_user(token:str|None=None,db:Session=Depends(get_db)):
     from fastapi import Header
@@ -89,8 +91,7 @@ def me(u:User=Depends(user_dep)): return {'id':u.id,'name':u.name,'email':u.emai
 def event_view(db,e):
     remaining={}
     for kind,capacity in [('vip',e.vip_capacity),('general',e.general_capacity)]:
-        held=db.scalar(select(func.coalesce(func.sum(Booking.quantity),0)).where(Booking.event_id==e.id,Booking.ticket_type==kind,Booking.status.in_(['confirmed','reserved']))) or 0
-        remaining[kind]=capacity-held
+        remaining[kind]=db.scalar(select(func.count(Ticket.id)).where(Ticket.event_id==e.id,Ticket.type==kind,Ticket.situation=='available')) or 0
     return {'id':e.id,'organizer_id':e.organizer_id,'title':e.title,'description':e.description,'venue':e.venue,'event_date':e.event_date.isoformat(),'sales_end':e.sales_end.isoformat(),'total_seats':e.total_seats,'vip_capacity':e.vip_capacity,'general_capacity':e.general_capacity,'vip_price':e.vip_price,'general_price':e.general_price,'available':remaining}
 @app.get('/api/events')
 def events(db:Session=Depends(get_db)):
@@ -100,7 +101,10 @@ def create_event(data:EventIn,db:Session=Depends(get_db),u:User=Depends(role('or
     if data.total_seats!=data.vip_capacity+data.general_capacity: raise HTTPException(422,'Total seats must equal VIP plus General capacity')
     if data.sales_end.tzinfo is None or data.event_date.tzinfo is None: raise HTTPException(422,'Dates must include timezone')
     if normalize_dt(data.sales_end)>=normalize_dt(data.event_date) or normalize_dt(data.sales_end)<=now(): raise HTTPException(422,'Sales end must be in the future and before event date')
-    e=Event(**data.model_dump(),organizer_id=u.id); db.add(e); db.commit(); db.refresh(e); return event_view(db,e)
+    e=Event(**data.model_dump(),organizer_id=u.id); db.add(e); db.flush()
+    db.add_all([Ticket(event_id=e.id,type='vip') for _ in range(e.vip_capacity)])
+    db.add_all([Ticket(event_id=e.id,type='general') for _ in range(e.general_capacity)])
+    db.commit(); db.refresh(e); return event_view(db,e)
 @app.post('/api/promos')
 def create_promo(data:PromoIn,db:Session=Depends(get_db),u:User=Depends(role('organizer','admin'))):
     e=db.get(Event,data.event_id)
@@ -125,9 +129,8 @@ def create_booking(kind:str,data:BookIn,db:Session=Depends(get_db),u:User=Depend
         if not e: raise HTTPException(404,'Event not found')
         if now()>=normalize_dt(e.sales_end): raise HTTPException(409,'Ticket sales have ended')
         if kind=='reserve' and (normalize_dt(e.sales_end)-now()).total_seconds()<=86400: raise HTTPException(409,'Reservations are disabled on the final day of sales')
-        capacity=e.vip_capacity if data.ticket_type=='vip' else e.general_capacity
-        held=db.scalar(select(func.coalesce(func.sum(Booking.quantity),0)).where(Booking.event_id==e.id,Booking.ticket_type==data.ticket_type,Booking.status.in_(['confirmed','reserved']))) or 0
-        left=remaining_capacity(capacity,held)
+        available=db.scalars(select(Ticket).where(Ticket.event_id==e.id,Ticket.type==data.ticket_type,Ticket.situation=='available').limit(data.quantity)).all()
+        left=len(available)
         if data.quantity>left: raise HTTPException(409,f'Only {left} {data.ticket_type} tickets available')
         price=e.vip_price if data.ticket_type=='vip' else e.general_price
         subtotal=price*data.quantity; discount=0; promo=None
@@ -143,6 +146,7 @@ def create_booking(kind:str,data:BookIn,db:Session=Depends(get_db),u:User=Depend
         b=Booking(customer_id=u.id,event_id=e.id,ticket_type=data.ticket_type,quantity=data.quantity,unit_price=price,subtotal=subtotal,discount=discount,promo_id=promo.id if promo else None,status='reserved' if reserved else 'confirmed',payment_status='deposit_paid' if reserved else 'paid',deposit_paid=deposit,reservation_expires_at=expires)
         db.add(b); db.flush()
         if promo: db.add(PromoRedemption(promo_id=promo.id,booking_id=b.id,customer_id=u.id))
+        for ticket in available: ticket.situation='reserved' if reserved else 'sold'; ticket.booking_id=b.id
         db.commit(); return {'id':b.id,'status':b.status,'quantity':b.quantity,'amount_due_now':deposit,'remaining_due':total-deposit,'reservation_expires_at':b.reservation_expires_at.isoformat() if b.reservation_expires_at else None}
     except Exception:
         db.rollback(); raise
@@ -155,7 +159,9 @@ def pay_reservation(booking_id:int,data:PayIn,db:Session=Depends(get_db),u:User=
         raise HTTPException(409,'Reservation expired or cannot be paid')
     amount=b.subtotal-b.discount-b.deposit_paid
     if data.amount!=amount: raise HTTPException(422,f'Pay exactly {amount} remaining')
-    b.deposit_paid+=data.amount; b.status='confirmed'; b.payment_status='paid'; b.reservation_expires_at=None; db.commit(); return {'status':b.status,'payment_status':b.payment_status}
+    b.deposit_paid+=data.amount; b.status='confirmed'; b.payment_status='paid'; b.reservation_expires_at=None
+    for ticket in db.scalars(select(Ticket).where(Ticket.booking_id==b.id)).all(): ticket.situation='sold'
+    db.commit(); return {'status':b.status,'payment_status':b.payment_status}
 @app.get('/api/bookings/mine')
 def my_bookings(db:Session=Depends(get_db),u:User=Depends(role('customer'))):
     expire_reservations(db)
@@ -174,7 +180,9 @@ def refund(booking_id:int,data:RefundIn,db:Session=Depends(get_db),u:User=Depend
     pct=refund_percent(b.created_at,e.event_date,now())
     paid=b.subtotal-b.discount; amount=paid*pct//100
     if pct==0: raise HTTPException(409,'No refund on the event date')
-    db.add(Refund(booking_id=b.id,customer_id=u.id,amount=amount,percentage=pct,reason=data.reason,status='approved')); b.status='refunded'; b.payment_status='refunded'; db.commit()
+    db.add(Refund(booking_id=b.id,customer_id=u.id,amount=amount,percentage=pct,reason=data.reason,status='approved')); b.status='refunded'; b.payment_status='refunded'
+    for ticket in db.scalars(select(Ticket).where(Ticket.booking_id==b.id)).all(): ticket.situation='available'; ticket.booking_id=None
+    db.commit()
     # Promo usage counts attempts/purchases and is never restored after refund.
     return {'booking_id':b.id,'refund_amount':amount,'refund_percent':pct,'status':'approved'}
 @app.get('/api/organizer/summary')
