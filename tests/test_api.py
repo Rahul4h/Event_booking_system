@@ -68,6 +68,24 @@ class CheckoutApiTests(unittest.TestCase):
   r=self.client.post('/api/bookings/reserve',headers={'Idempotency-Key':str(uuid.uuid4())},json=body);self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.json()['amount_paid_now'],1000);self.assertEqual(r.json()['remaining_due'],4000)
   otp=self.client.post('/api/customer/otp/verify',json={'email':body['email'],'otp':r.json()['otp']}).json()['access_token']
   paid=self.client.post(f"/api/customer/bookings/{r.json()['booking_id']}/pay",headers={'Authorization':'Bearer '+otp},json={'amount':4000});self.assertEqual(paid.status_code,200,paid.text)
+ def test_parallel_purchases_for_one_email_share_latest_active_otp(self):
+  from concurrent.futures import ThreadPoolExecutor
+  event=self.make_event(4);email=f'{uuid.uuid4().hex}@example.com'
+  def buy(i):
+   body={'name':'Multi Purchase','email':email,'phone':'+8801712345678','event_id':event,'ticket_type':'general','quantity':1,'promo_code':None,'kind':'book'}
+   return self.client.post('/api/bookings/book',headers={'Idempotency-Key':str(uuid.uuid4())},json=body)
+  with ThreadPoolExecutor(max_workers=2) as pool:a,b=list(pool.map(buy,(1,2)))
+  self.assertEqual(a.status_code,200,a.text);self.assertEqual(b.status_code,200,b.text);self.assertEqual(a.json()['otp'],b.json()['otp']);self.assertGreaterEqual(a.json()['otp_expires_seconds'],1);self.assertLessEqual(a.json()['otp_expires_seconds'],60)
+  verified=self.client.post('/api/customer/otp/verify',json={'email':email,'otp':a.json()['otp']});self.assertEqual(verified.status_code,200,verified.text)
+  bookings=self.client.get('/api/customer/bookings',headers={'Authorization':'Bearer '+verified.json()['access_token']}).json()['bookings'];self.assertEqual(len(bookings),2)
+ def test_organizer_customer_details_are_private_until_authorized(self):
+  event=self.make_event();email=f'{uuid.uuid4().hex}@example.com'
+  for kind in ('book','reserve'):
+   body={'name':'Privacy Check','email':email,'phone':'+8801712345678','event_id':event,'ticket_type':'general','quantity':1,'promo_code':None,'kind':kind}
+   response=self.client.post(f'/api/bookings/{kind}',headers={'Idempotency-Key':str(uuid.uuid4())},json=body);self.assertEqual(response.status_code,200,response.text)
+  rows=self.client.get('/api/organizer/customers',headers={'Authorization':'Bearer '+self.organizer_token});self.assertEqual(rows.status_code,200,rows.text)
+  customer=next(x for x in rows.json() if x['email']==email);self.assertEqual(customer['sold_tickets'],1);self.assertEqual(customer['reserved_tickets'],1)
+  self.assertEqual(self.client.get('/api/organizer/customers').status_code,401)
  def test_capacity_and_customer_signup_removed(self):
   event=self.make_event();body=self.payload(event,2);r=self.client.post('/api/bookings/book',headers={'Idempotency-Key':str(uuid.uuid4())},json=body);self.assertEqual(r.status_code,200,r.text)
   other=self.payload(event);reject=self.client.post('/api/bookings/book',headers={'Idempotency-Key':str(uuid.uuid4())},json=other);self.assertEqual(reject.status_code,409)

@@ -30,6 +30,31 @@ class RedisState:
         if not ok:
             if APP_ENV=='production':raise RedisError('Redis state store unavailable')
             with self.lock:self.memory[key]=(raw,time.monotonic()+ttl)
+    def get_with_ttl(self,key):
+        script="local v=redis.call('GET',KEYS[1]); if not v then return nil end; return {v,redis.call('PTTL',KEYS[1])}"
+        ok,result=self._call(lambda:self.client.eval(script,1,key))
+        if ok:
+            if not result:return None
+            raw=result[0]
+            try:value=json.loads(raw)
+            except (TypeError,ValueError):value=raw
+            return value,max(0,int(result[1]))
+        if APP_ENV=='production':raise RedisError('Redis state store unavailable')
+        with self.lock:
+            item=self.memory.get(key)
+            if not item or item[1]<=time.monotonic():self.memory.pop(key,None);return None
+            try:value=json.loads(item[0])
+            except (TypeError,ValueError):value=item[0]
+            return value,max(0,int((item[1]-time.monotonic())*1000))
+    def set_if_absent(self,key,value,ttl):
+        raw=value if isinstance(value,str) else json.dumps(value,separators=(',',':'))
+        ok,result=self._call(lambda:self.client.set(key,raw,nx=True,ex=ttl))
+        if ok:return bool(result)
+        if APP_ENV=='production':raise RedisError('Redis state store unavailable')
+        with self.lock:
+            item=self.memory.get(key)
+            if item and item[1]>time.monotonic():return False
+            self.memory[key]=(raw,time.monotonic()+ttl);return True
     def get(self,key):
         ok,value=self._call(lambda:self.client.get(key))
         if ok:

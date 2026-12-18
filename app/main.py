@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBearer,HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
-from sqlalchemy import select,func
+from sqlalchemy import select,func,case
 from sqlalchemy.exc import IntegrityError
 from redis.exceptions import RedisError
 from starlette.responses import JSONResponse
@@ -115,11 +115,14 @@ def customer_email_dep(creds:HTTPAuthorizationCredentials|None=Depends(bearer)):
 
 def _otp_digest(email,code):return hmac.new(SECRET_KEY.encode(),(email+'|'+code).encode(),hashlib.sha256).hexdigest()
 def _issue_otp(email):
-    current=state.get('otp:'+email)
-    if isinstance(current,dict) and current.get('code'):return str(current['code'])
-    code=f'{secrets.randbelow(1_000_000):06d}'
-    state.put('otp:'+email,{'digest':_otp_digest(email,code),'code':code},OTP_TTL)
-    return code
+    key='otp:'+email
+    for _ in range(3):
+        current=state.get_with_ttl(key)
+        if current and isinstance(current[0],dict) and current[0].get('code'):
+            return str(current[0]['code']),max(1,(current[1]+999)//1000)
+        code=f'{secrets.randbelow(1_000_000):06d}'
+        if state.set_if_absent(key,{'digest':_otp_digest(email,code),'code':code},OTP_TTL):return code,OTP_TTL
+    raise HTTPException(503,'Unable to issue a customer OTP; retry with the same Idempotency-Key')
 def _booking_view(b,e):
     return {'id':b.id,'event':e.title,'event_id':e.id,'event_date':normalize_dt(e.event_date).isoformat(),'sales_end':normalize_dt(e.sales_end).isoformat(),'ticket_type':b.ticket_type,'quantity':b.quantity,'total':b.subtotal-b.discount,'deposit_paid':b.deposit_paid,'status':b.status,'payment_status':b.payment_status,'cancel_allowed':b.status in ('confirmed','reserved') and normalize_dt(e.event_date).date()>now().date()}
 def _refresh_customer_cache(email):
@@ -155,7 +158,15 @@ class CustomerIn(BaseModel):
     def normalize_email(cls,v):return v.strip().lower()
 class EventIn(BaseModel):title:str=Field(min_length=2,max_length=180);description:str='';venue:str=Field(min_length=2,max_length=250);event_date:datetime;sales_end:datetime;total_seats:int=Field(gt=0,le=100000);vip_capacity:int=Field(ge=0);general_capacity:int=Field(ge=0);vip_price:int=Field(ge=0);general_price:int=Field(ge=0)
 class PromoIn(BaseModel):event_id:int;code:str=Field(min_length=2,max_length=40);ticket_type:str;discount_percent:int=Field(gt=0,le=100);usage_limit:int=Field(gt=0);expires_at:datetime|None=None
-class BookIn(CustomerIn):event_id:int;ticket_type:str;quantity:int=Field(gt=0,le=20);promo_code:str|None=None;kind:str='book'
+class BookIn(CustomerIn):
+    event_id:int
+    ticket_type:str
+    quantity:int=Field(gt=0,le=20)
+    promo_code:str|None=None
+    kind:str='book'
+    @field_validator('promo_code')
+    @classmethod
+    def normalize_promo(cls,v):return v.strip().upper() if v else None
 class PayIn(BaseModel):amount:int=Field(gt=0)
 class CancelIn(BaseModel):reason:str=Field(min_length=3,max_length=300)
 class OtpVerify(BaseModel):
@@ -210,14 +221,23 @@ def create_event(data:EventIn,db:Session=Depends(get_db),u:User=Depends(role('or
     db.commit();db.refresh(e);return {'id':e.id,'title':e.title,'vip_capacity':e.vip_capacity,'general_capacity':e.general_capacity,'vip_price':e.vip_price,'general_price':e.general_price,'available':{'vip':e.vip_capacity,'general':e.general_capacity}}
 @app.post('/api/promos')
 def create_promo(data:PromoIn,db:Session=Depends(get_db),u:User=Depends(role('organizer','admin'))):
-    e=db.get(Event,data.event_id)
-    if not e or (u.role!='admin' and e.organizer_id!=u.id):raise HTTPException(404,'Event not found')
     if data.ticket_type not in ('vip','general','both'):raise HTTPException(422,'Invalid ticket type')
     if data.expires_at and data.expires_at.tzinfo is None:raise HTTPException(422,'Expiry must include timezone')
-    p=Promo(**data.model_dump(exclude={'code'}),code=data.code.upper(),organizer_id=u.id);db.add(p);db.commit();db.refresh(p);return {'id':p.id,'code':p.code,'usage_limit':p.usage_limit}
+    try:
+        if engine.dialect.name=='sqlite':db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        e=_lock_event(db,data.event_id)
+        if not e or (u.role!='admin' and e.organizer_id!=u.id):raise HTTPException(404,'Event not found')
+        existing=db.scalar(select(Promo).where(Promo.event_id==e.id,Promo.code==data.code.strip().upper()))
+        if existing:raise HTTPException(409,'That promo code already exists for this event')
+        p=Promo(**data.model_dump(exclude={'code'}),code=data.code.strip().upper(),organizer_id=u.id);db.add(p);db.commit();db.refresh(p)
+        return {'id':p.id,'event_id':p.event_id,'code':p.code,'ticket_type':p.ticket_type,'discount_percent':p.discount_percent,'usage_limit':p.usage_limit}
+    except HTTPException:db.rollback();raise
+    except IntegrityError:db.rollback();raise HTTPException(409,'That promo code already exists for this event')
+    except Exception:db.rollback();raise
 @app.get('/api/promos/check')
 def check_promo(event_id:int,ticket_type:str,code:str,db:Session=Depends(get_db)):
-    p=db.scalar(select(Promo).where(Promo.event_id==event_id,Promo.code==code.upper(),Promo.active==True))
+    if ticket_type not in ('vip','general'):return {'valid':False,'message':'Choose VIP or General tickets first'}
+    p=db.scalar(select(Promo).where(Promo.event_id==event_id,Promo.code==code.strip().upper(),Promo.active==True))
     if not p or p.usage_count>=p.usage_limit or (p.expires_at and normalize_dt(p.expires_at)<=now()) or p.ticket_type not in (ticket_type,'both'):return {'valid':False,'message':'Promo invalid, expired, exhausted, or ticket-incompatible'}
     return {'valid':True,'discount_percent':p.discount_percent,'remaining_uses':p.usage_limit-p.usage_count}
 
@@ -232,8 +252,8 @@ def create_booking(kind:str,data:BookIn,idempotency_key:str=Header(alias='Idempo
         if prior:
             if prior.request_hash!=digest:raise HTTPException(409,'Idempotency key was already used for a different purchase')
             b=db.get(Booking,prior.booking_id);e=db.get(Event,b.event_id)
-            otp=_issue_otp(email);_refresh_customer_cache(email)
-            db.commit();return {'booking_id':b.id,'status':b.status,'quantity':b.quantity,'amount_paid_now':b.deposit_paid,'remaining_due':b.subtotal-b.discount-b.deposit_paid,'otp':otp,'otp_expires_seconds':OTP_TTL,'reservation_expires_at':normalize_dt(b.reservation_expires_at).isoformat() if b.reservation_expires_at else None,'event':e.title}
+            otp,otp_ttl=_issue_otp(email);_refresh_customer_cache(email)
+            db.commit();return {'booking_id':b.id,'status':b.status,'quantity':b.quantity,'amount_paid_now':b.deposit_paid,'remaining_due':b.subtotal-b.discount-b.deposit_paid,'total':b.subtotal-b.discount,'discount':b.discount,'unit_price':b.unit_price,'otp':otp,'otp_expires_seconds':otp_ttl,'reservation_expires_at':normalize_dt(b.reservation_expires_at).isoformat() if b.reservation_expires_at else None,'event':e.title}
         e=_lock_event(db,data.event_id)
         if not e:raise HTTPException(404,'Event not found')
         if now()>=normalize_dt(e.sales_end):raise HTTPException(409,'Ticket sales have ended')
@@ -260,15 +280,15 @@ def create_booking(kind:str,data:BookIn,idempotency_key:str=Header(alias='Idempo
         for ticket in available:ticket.situation='reserved' if reserved else 'sold';ticket.booking_id=b.id
         db.add(IdempotencyRecord(customer_email=email,key=idempotency_key,request_hash=digest,booking_id=b.id));db.commit()
         for expired_email in expired_emails:_refresh_customer_cache(expired_email)
-        otp=_issue_otp(email);_refresh_customer_cache(email)
-        return {'booking_id':b.id,'status':b.status,'quantity':b.quantity,'amount_paid_now':deposit,'remaining_due':total-deposit,'otp':otp,'otp_expires_seconds':OTP_TTL,'reservation_expires_at':normalize_dt(expires).isoformat() if expires else None,'event':e.title}
+        otp,otp_ttl=_issue_otp(email);_refresh_customer_cache(email)
+        return {'booking_id':b.id,'status':b.status,'quantity':b.quantity,'amount_paid_now':deposit,'remaining_due':total-deposit,'total':total,'discount':discount,'unit_price':price,'otp':otp,'otp_expires_seconds':otp_ttl,'reservation_expires_at':normalize_dt(expires).isoformat() if expires else None,'event':e.title}
     except HTTPException:db.rollback();raise
     except IntegrityError:
         db.rollback();existing=db.scalar(select(IdempotencyRecord).where(IdempotencyRecord.customer_email==email,IdempotencyRecord.key==idempotency_key))
         if existing:
             if existing.request_hash!=digest:raise HTTPException(409,'Idempotency key reused for different purchase')
-            b=db.get(Booking,existing.booking_id);otp=_issue_otp(email);_refresh_customer_cache(email)
-            return {'booking_id':b.id,'status':b.status,'quantity':b.quantity,'otp':otp,'otp_expires_seconds':OTP_TTL,'idempotent_replay':True}
+            b=db.get(Booking,existing.booking_id);otp,otp_ttl=_issue_otp(email);_refresh_customer_cache(email)
+            return {'booking_id':b.id,'status':b.status,'quantity':b.quantity,'total':b.subtotal-b.discount,'discount':b.discount,'unit_price':b.unit_price,'otp':otp,'otp_expires_seconds':otp_ttl,'idempotent_replay':True}
         raise
     except Exception:db.rollback();raise
 
@@ -333,5 +353,13 @@ def organizer_summary(db:Session=Depends(get_db),u:User=Depends(role('organizer'
         left={k:db.scalar(select(func.count(Ticket.id)).where(Ticket.event_id==e.id,Ticket.type==k,Ticket.situation=='available')) or 0 for k in ('vip','general')}
         rows.append({'event':e.title,'confirmed_quantity':sum(b.quantity for b in bs if b.status=='confirmed'),'reserved_quantity':sum(b.quantity for b in bs if b.status=='reserved'),'paid_gross':gross,'platform_fee_10_percent':gross//10,'organizer_net':gross-gross//10,'vip_remaining':left['vip'],'general_remaining':left['general']})
     return rows
+@app.get('/api/organizer/customers')
+def organizer_customers(event_id:int|None=None,db:Session=Depends(get_db),u:User=Depends(role('organizer'))):
+    sold=func.coalesce(func.sum(case((Booking.status=='confirmed',Booking.quantity),else_=0)),0).label('sold_tickets')
+    reserved=func.coalesce(func.sum(case((Booking.status=='reserved',Booking.quantity),else_=0)),0).label('reserved_tickets')
+    q=select(Customer.name,Customer.email,Customer.phone,Event.id.label('event_id'),Event.title.label('event'),sold,reserved).join(Booking,Booking.customer_email==Customer.email).join(Event,Event.id==Booking.event_id).where(Event.organizer_id==u.id,Booking.status.in_(['confirmed','reserved']))
+    if event_id is not None:q=q.where(Event.id==event_id)
+    q=q.group_by(Customer.name,Customer.email,Customer.phone,Event.id,Event.title).order_by(Customer.email,Event.title)
+    return [{'name':r.name,'email':r.email,'phone':r.phone,'event_id':r.event_id,'event':r.event,'sold_tickets':int(r.sold_tickets),'reserved_tickets':int(r.reserved_tickets)} for r in db.execute(q)]
 @app.get('/api/health')
 def health():return {'status':'ok','rate_limit_per_second':RATE_LIMIT_PER_SECOND}
