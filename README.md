@@ -93,6 +93,10 @@ Future Enhancements (If Given More Time)
 
 
 
+
+• Payment Gateway Integration: Integrate a real payment gateway to handle live transactions securely.
+
+
 • Assigned Seat Numbers: Allow users to book specific, numbered seats so ownership disputes can be resolved immediately.
 
 • Email Verification: Enforce proper email verification during registration or booking to prevent fake accounts and invalid inputs.
